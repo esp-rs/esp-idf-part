@@ -85,9 +85,10 @@ impl PartitionTable {
     {
         let input: Vec<u8> = data.into();
 
-        // If a partition table was detected from ESP-IDF (eg. using `esp-idf-sys`) then
-        // it will be passed in its _binary_ form. Otherwise, it will be provided as a
-        // CSV. A binary partition table starts with 0xAA 0x50 magic bytes.
+        // If a partition table was detected from ESP-IDF (eg. using
+        // `esp-idf-sys`) then it will be passed in its _binary_ form.
+        // Otherwise, it will be provided as a CSV. A binary partition table
+        // starts with 0xAA 0x50 magic bytes.
         if input.starts_with(&[0xAA, 0x50]) {
             Self::try_from_bytes(&*input)
         } else {
@@ -138,8 +139,8 @@ impl PartitionTable {
 
                 ctx.update(line);
             } else {
-                // We're finished parsing the binary data, time to construct and return the
-                // [PartitionTable].
+                // We're finished parsing the binary data, time to construct and
+                // return the [PartitionTable].
                 let table = Self::new(partitions);
                 table.validate()?;
 
@@ -271,8 +272,8 @@ impl PartitionTable {
             partition.write_csv(&mut writer)?;
         }
 
-        // Append the serialized partitions to the header text, leaving us with our
-        // completed CSV text
+        // Append the serialized partitions to the header text, leaving us with
+        // our completed CSV text
         csv.push_str(&String::from_utf8_lossy(&writer.into_inner().unwrap()));
 
         Ok(csv)
@@ -290,7 +291,8 @@ impl PartitionTable {
             return Err(Error::NoAppPartition);
         }
 
-        // There can be at most one partition of type 'app' and of subtype 'factory'
+        // There can be at most one partition of type 'app' and of subtype
+        // 'factory'
         if self
             .partitions
             .iter()
@@ -301,7 +303,8 @@ impl PartitionTable {
             return Err(Error::MultipleFactoryPartitions);
         }
 
-        // There can be at most one partition of type 'data' and of subtype 'otadata'
+        // There can be at most one partition of type 'data' and of subtype
+        // 'otadata'
         if self
             .partitions
             .iter()
@@ -313,13 +316,14 @@ impl PartitionTable {
         }
 
         for partition in &self.partitions {
-            // Partitions of type 'app' have to be placed at offsets aligned to 0x10000
-            // (64k)
+            // Partitions of type 'app' have to be placed at offsets aligned to
+            // 0x10000 (64k)
             if partition.ty() == Type::App && partition.offset().rem(APP_PARTITION_ALIGNMENT) != 0 {
                 return Err(Error::UnalignedPartition);
             }
 
-            // Partitions of type 'data' have to be placed at offsets aligned to 0x1000 (4k)
+            // Partitions of type 'data' have to be placed at offsets aligned to
+            // 0x1000 (4k)
             if partition.ty() == Type::Data && partition.offset().rem(DATA_PARTITION_ALIGNMENT) != 0
             {
                 return Err(Error::UnalignedPartition);
