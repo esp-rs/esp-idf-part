@@ -210,6 +210,10 @@ impl PartitionTable {
     }
 
     /// Convert a partition table to binary
+    ///
+    /// Returns an error if the table has more than 94 partitions: the
+    /// partitions, the MD5 checksum entry and the end marker must fit in the
+    /// 0xC00 bytes of the binary table.
     pub fn to_bin(&self) -> Result<Vec<u8>, Error> {
         const MAX_PARTITION_LENGTH: usize = 0xC00;
         const PARTITION_TABLE_SIZE: usize = 0x1000;
@@ -217,21 +221,19 @@ impl PartitionTable {
         // The partition entries and the entry for the MD5 checksum must leave
         // room for at least one more entry, which is the end marker. This is
         // the same limit as `gen_esp32part.py` of ESP-IDF.
-        let written = self
-            .partitions
-            .len()
-            .checked_mul(PARTITION_SIZE)
-            .and_then(|size| size.checked_add(PARTITION_SIZE))
-            .filter(|&size| size < MAX_PARTITION_LENGTH)
-            .ok_or_else(|| {
-                Error::IoError(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "A partition table holds at most {} partitions",
-                        MAX_PARTITION_LENGTH / PARTITION_SIZE - 2
-                    ),
-                ))
-            })?;
+        const MAX_PARTITIONS: usize = MAX_PARTITION_LENGTH / PARTITION_SIZE - 2;
+
+        if self.partitions.len() > MAX_PARTITIONS {
+            return Err(Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "The partition table has {} partitions, but at most {MAX_PARTITIONS} fit in its binary form",
+                    self.partitions.len()
+                ),
+            )));
+        }
+
+        let written = (self.partitions.len() + 1) * PARTITION_SIZE;
 
         let mut result = Vec::with_capacity(PARTITION_TABLE_SIZE);
         let mut hasher = HashWriter::new(&mut result);
