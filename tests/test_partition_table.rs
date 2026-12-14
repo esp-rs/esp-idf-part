@@ -1,6 +1,6 @@
 use std::fs;
 
-use esp_idf_part::{AppType, Error, Flags, Partition, PartitionTable, SubType, Type};
+use esp_idf_part::{AppType, DataType, Error, Flags, Partition, PartitionTable, SubType, Type};
 
 #[test]
 fn test_parse_bin() {
@@ -255,6 +255,85 @@ fn test_maximum_partition_size_is_enforced() -> Result<(), String> {
         Err(Error::PartitionTooLarge(name)) if &name == "factory" => Ok(()),
         result => Err(format!(
             "expected `Err(Error::PartitionTooLarge(\"factory\"))`, found `{result:?}`"
+        )),
+    }
+}
+
+#[test]
+fn test_empty_input_is_an_error() -> Result<(), String> {
+    match PartitionTable::try_from(Vec::<u8>::new()) {
+        Err(Error::NoAppPartition) => Ok(()),
+        result => Err(format!(
+            "expected `Err(Error::NoAppPartition)`, found `{result:?}`"
+        )),
+    }
+}
+
+#[test]
+fn test_one_byte_input_is_an_error() -> Result<(), String> {
+    // The first byte of the binary magic is not valid UTF-8, so the input is
+    // not CSV either.
+    match PartitionTable::try_from(vec![0xAA]) {
+        Err(Error::FromUtf8Error(_)) => Ok(()),
+        result => Err(format!(
+            "expected `Err(Error::FromUtf8Error(_))`, found `{result:?}`"
+        )),
+    }
+}
+
+#[test]
+fn test_magic_only_input_is_an_error() -> Result<(), String> {
+    match PartitionTable::try_from(vec![0xAA, 0x50]) {
+        Err(Error::LengthNotMultipleOf32) => Ok(()),
+        result => Err(format!(
+            "expected `Err(Error::LengthNotMultipleOf32)`, found `{result:?}`"
+        )),
+    }
+}
+
+/// Make a valid partition table with `count` partitions: one `app` partition
+/// and the other partitions of type `data`
+fn table_with_partitions(count: usize) -> PartitionTable {
+    let app = Partition::new(
+        "factory",
+        Type::App,
+        SubType::App(AppType::Factory),
+        0x100000,
+        0x100000,
+        Flags::empty(),
+    );
+    let data = (1..count).map(|index| {
+        Partition::new(
+            format!("data{index}"),
+            Type::Data,
+            SubType::Data(DataType::Nvs),
+            0x9000 + 0x1000 * index as u32,
+            0x1000,
+            Flags::empty(),
+        )
+    });
+
+    PartitionTable::new(std::iter::once(app).chain(data).collect())
+}
+
+#[test]
+fn test_maximum_number_of_partitions_is_converted_to_binary() {
+    // 94 partitions, the entry of the MD5 checksum and the end marker fill the
+    // 0xC00 bytes of the table
+    let table = table_with_partitions(94);
+    let bin = table.to_bin().unwrap();
+
+    assert_eq!(bin.len(), 0xC00);
+    assert_eq!(PartitionTable::try_from_bytes(bin).unwrap(), table);
+}
+
+#[test]
+fn test_too_many_partitions_are_not_converted_to_binary() -> Result<(), String> {
+    // 95 partitions leave no room for the end marker
+    match table_with_partitions(95).to_bin() {
+        Err(Error::IoError(error)) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        result => Err(format!(
+            "expected `Err(Error::IoError(_))` of kind `InvalidInput`, found `{result:?}`"
         )),
     }
 }

@@ -88,7 +88,7 @@ impl PartitionTable {
         // If a partition table was detected from ESP-IDF (eg. using `esp-idf-sys`) then
         // it will be passed in its _binary_ form. Otherwise, it will be provided as a
         // CSV. A binary partition table starts with 0xAA 0x50 magic bytes.
-        if input[..2] == [0xAA, 0x50] {
+        if input.starts_with(&[0xAA, 0x50]) {
             Self::try_from_bytes(&*input)
         } else {
             Self::try_from_str(String::from_utf8(input)?)
@@ -214,6 +214,25 @@ impl PartitionTable {
         const MAX_PARTITION_LENGTH: usize = 0xC00;
         const PARTITION_TABLE_SIZE: usize = 0x1000;
 
+        // The partition entries and the entry for the MD5 checksum must leave
+        // room for at least one more entry, which is the end marker. This is
+        // the same limit as `gen_esp32part.py` of ESP-IDF.
+        let written = self
+            .partitions
+            .len()
+            .checked_mul(PARTITION_SIZE)
+            .and_then(|size| size.checked_add(PARTITION_SIZE))
+            .filter(|&size| size < MAX_PARTITION_LENGTH)
+            .ok_or_else(|| {
+                Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "A partition table holds at most {} partitions",
+                        MAX_PARTITION_LENGTH / PARTITION_SIZE - 2
+                    ),
+                ))
+            })?;
+
         let mut result = Vec::with_capacity(PARTITION_TABLE_SIZE);
         let mut hasher = HashWriter::new(&mut result);
 
@@ -226,7 +245,6 @@ impl PartitionTable {
         writer.write_all(&MD5_PART_MAGIC_BYTES)?;
         writer.write_all(hash.as_slice())?;
 
-        let written = self.partitions.len() * PARTITION_SIZE + 32;
         let padding = std::iter::repeat_n(0xFF, MAX_PARTITION_LENGTH - written).collect::<Vec<_>>();
 
         writer.write_all(&padding)?;
