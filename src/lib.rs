@@ -1,66 +1,123 @@
 //! A library for parsing and generating ESP-IDF partition tables, both in the
-//! binary and CSV formats as described in the ESP-IDF documentation.
+//! binary and CSV formats, following the `gen_esp32part.py` tool of ESP-IDF.
 //!
 //! For additional information regarding the partition table format please refer
 //! to the ESP-IDF documentation:
 //! <https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/partition-tables.html>
 //!
-//! ## Features
-//!
-//! There is currently only a single feature, `std`; this feature is enabled by
-//! default.
-//!
-//! The following functionality is unavailable if the `std` feature is disabled:
-//!
-//! - (De)serializing a [PartitionTable] from/to CSV or binary format
-//! - Writing a [Partition] to a CSV or binary writer
-//!
 //! ## Examples
 //!
-//! ```rust,ignore
-//! // Read a partition table from a CSV file:
-//! let csv = std::fs::read_to_string("partitions.csv").unwrap();
-//! let table = PartitionTable::try_from_str(csv).unwrap();
+//! ```rust
+//! use esp_idf_part::{AppType, DataType, FlashLayout, PartitionTable, SubType, Type};
 //!
-//! // Read a partition table from a binary file:
-//! let bin = std::fs::read("partitions.bin").unwrap();
-//! let table = PartitionTable::try_from_bytes(bin).unwrap();
+//! let csv = "
+//! ## Name,   Type, SubType, Offset,  Size, Flags
+//! nvs,      data, nvs,     ,        0x6000,
+//! phy_init, data, phy,     ,        0x1000,
+//! factory,  app,  factory, ,        1M,
+//! ";
 //!
-//! // Or, you can automatically determine which format is being passed:
-//! let table = PartitionTable::try_from(csv).unwrap();
-//! let table = PartitionTable::try_from(bin).unwrap();
+//! // Partitions without an offset are placed after the partition table, which
+//! // is at 0x8000 by default
+//! let layout = FlashLayout::default();
+//! let table = PartitionTable::try_from_str(csv, &layout)?;
 //!
-//! // You can find a partition by name, type, or subtype:
-//! let foo = table.find("factory").unwrap();
-//! let bar = table.find_by_type(Type::App).unwrap();
-//! let baz = table.find_by_type(Type::Data, DataType::Ota).unwrap();
+//! // Find a partition by name, type, or subtype
+//! let nvs = table.find("nvs").unwrap();
+//! assert_eq!(nvs.offset(), 0x9000);
+//! let factory = table.find_by_type(Type::App).unwrap();
+//! assert_eq!(factory.offset(), 0x10000);
+//! let phy = table
+//!     .find_by_subtype(Type::Data, SubType::Data(DataType::Phy))
+//!     .unwrap();
+//! assert_eq!(phy.name(), "phy_init");
+//!
+//! // Convert to the binary format, and back. `PartitionTable::try_from` accepts
+//! // both formats.
+//! let bin = table.to_bin()?;
+//! assert_eq!(PartitionTable::try_from(bin, &layout)?, table);
+//! # Ok::<(), esp_idf_part::Error>(())
 //! ```
 
-use std::{io::Write as _, ops::Rem as _};
+use md5::{Digest, Md5};
 
-use deku::prelude::DekuContainerRead as _;
-use serde::{Deserialize, Serialize};
-
+use self::partition::ENTRY_SIZE;
 pub use self::{
     error::Error,
-    partition::{AppType, DataType, Flags, Partition, SubType, Type},
-};
-use self::{
-    hash_writer::HashWriter,
-    partition::{DeserializedBinPartition, DeserializedCsvPartition},
+    partition::{
+        AppType,
+        BootloaderType,
+        DataType,
+        Flags,
+        Partition,
+        PartitionTableType,
+        SubType,
+        Type,
+    },
 };
 
+mod csv;
 mod error;
 mod partition;
 
-pub(crate) const MD5_NUM_MAGIC_BYTES: usize = 16;
-const MD5_PART_MAGIC_BYTES: [u8; MD5_NUM_MAGIC_BYTES] = [
+/// Size of the flash sector which holds the partition table
+const PARTITION_TABLE_SIZE: u32 = 0x1000;
+/// Size of the binary partition table: the partition entries, the MD5 entry,
+/// and the end marker
+const MAX_PARTITION_TABLE_LEN: usize = 0xC00;
+/// The partition entries and the MD5 entry must leave room for the end marker
+const MAX_PARTITIONS: usize = MAX_PARTITION_TABLE_LEN / ENTRY_SIZE - 2;
+/// The bootloader and `gen_esp32part.py` only check the first two bytes
+const MD5_MAGIC_BYTES: [u8; 2] = [0xEB, 0xEB];
+const MD5_ENTRY_PREFIX: [u8; 16] = [
     0xEB, 0xEB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
-const PARTITION_SIZE: usize = 32;
+const END_MARKER: [u8; ENTRY_SIZE] = [0xFF; ENTRY_SIZE];
+
+/// The placement of the bootloader and the partition table in flash
+///
+/// These are the `--offset`, `--primary-bootloader-offset` and
+/// `--recovery-bootloader-offset` arguments of `gen_esp32part.py`.
+///
+/// Start from [`FlashLayout::default`] and set the fields you need:
+///
+/// ```rust
+/// let mut layout = esp_idf_part::FlashLayout::default();
+/// layout.primary_bootloader_offset = Some(0x0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FlashLayout {
+    /// Offset of the partition table (`CONFIG_PARTITION_TABLE_OFFSET`)
+    ///
+    /// CSV partitions without an offset start after the partition table, and
+    /// all partitions other than the primary bootloader and partition table
+    /// must start after it.
+    pub partition_table_offset: u32,
+    /// Offset of the primary bootloader, which depends on the chip
+    ///
+    /// Required by CSV partitions of type `bootloader`.
+    pub primary_bootloader_offset: Option<u32>,
+    /// Offset of the recovery bootloader
+    ///
+    /// Required by CSV partitions of type `bootloader` and subtype `recovery`.
+    pub recovery_bootloader_offset: Option<u32>,
+}
+
+impl Default for FlashLayout {
+    /// The partition table at 0x8000, the ESP-IDF default, without bootloader
+    /// offsets
+    fn default() -> Self {
+        Self {
+            partition_table_offset: 0x8000,
+            primary_bootloader_offset: None,
+            recovery_bootloader_offset: None,
+        }
+    }
+}
 
 /// A partition table; a collection of partitions
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartitionTable {
     partitions: Vec<Partition>,
 }
@@ -68,128 +125,71 @@ pub struct PartitionTable {
 impl PartitionTable {
     /// Construct a new partition table from zero or more partitions
     ///
-    /// Note that in order for a partition table to pass validation, it must
-    /// have at least one partition with type [`Type::App`].
+    /// The partitions are not validated, see [`PartitionTable::validate`].
     pub fn new(partitions: Vec<Partition>) -> Self {
         Self { partitions }
     }
 
-    /// Attempt to parse either a binary or CSV partition table from the given
-    /// input.
+    /// Parse and validate either a binary or a CSV partition table
     ///
-    /// For more information on the partition table format see:
-    /// <https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/partition-tables.html>
-    pub fn try_from<D>(data: D) -> Result<Self, Error>
-    where
-        D: Into<Vec<u8>>,
-    {
-        let input: Vec<u8> = data.into();
+    /// Binary partition tables start with the `0xAA 0x50` magic bytes.
+    pub fn try_from(data: impl AsRef<[u8]>, layout: &FlashLayout) -> Result<Self, Error> {
+        let data = data.as_ref();
 
-        // If a partition table was detected from ESP-IDF (eg. using
-        // `esp-idf-sys`) then it will be passed in its _binary_ form.
-        // Otherwise, it will be provided as a CSV. A binary partition table
-        // starts with 0xAA 0x50 magic bytes.
-        if input.starts_with(&[0xAA, 0x50]) {
-            Self::try_from_bytes(&*input)
+        if data.starts_with(&[0xAA, 0x50]) {
+            Self::try_from_bytes(data, layout)
         } else {
-            Self::try_from_str(String::from_utf8(input)?)
+            Self::try_from_str(String::from_utf8(data.to_vec())?, layout)
         }
     }
 
-    /// Attempt to parse a binary partition table from the given bytes.
+    /// Parse and validate a binary partition table
     ///
-    /// For more information on the partition table format see:
-    /// <https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/partition-tables.html>
-    pub fn try_from_bytes<B>(bytes: B) -> Result<Self, Error>
-    where
-        B: Into<Vec<u8>>,
-    {
-        use md5::Digest;
+    /// The data after the end marker is ignored.
+    pub fn try_from_bytes(bytes: impl AsRef<[u8]>, layout: &FlashLayout) -> Result<Self, Error> {
+        let mut md5 = Md5::new();
+        let mut partitions = Vec::new();
 
-        const END_MARKER: [u8; 32] = [0xFF; 32];
+        for (index, entry) in bytes.as_ref().chunks(ENTRY_SIZE).enumerate() {
+            let entry: &[u8; ENTRY_SIZE] =
+                entry.try_into().map_err(|_| Error::LengthNotMultipleOf32)?;
 
-        let data = bytes.into();
-
-        // The data's MUST be an even multiple of 32
-        if data.len() % 32 != 0 {
-            return Err(Error::LengthNotMultipleOf32);
-        }
-
-        let mut ctx = md5::Md5::new();
-
-        let mut partitions = vec![];
-        for line in data.chunks_exact(PARTITION_SIZE) {
-            if line.starts_with(&MD5_PART_MAGIC_BYTES) {
-                // The first 16 bytes are just the marker. The next 16 bytes is
-                // the actual MD5 string.
-                let digest_in_file = &line[16..32];
-                let digest_computed = ctx.clone().finalize();
-
-                if digest_computed.as_slice() != digest_in_file {
-                    return Err(Error::InvalidChecksum {
-                        expected: digest_in_file.to_vec(),
-                        computed: digest_computed.to_vec(),
-                    });
-                }
-            } else if line != END_MARKER {
-                let (_, partition) = DeserializedBinPartition::from_bytes((line, 0))?;
-
-                let partition = Partition::from(partition);
-                partitions.push(partition);
-
-                ctx.update(line);
-            } else {
-                // We're finished parsing the binary data, time to construct and
-                // return the [PartitionTable].
+            if *entry == END_MARKER {
                 let table = Self::new(partitions);
-                table.validate()?;
+                table.validate(layout)?;
 
                 return Ok(table);
+            }
+
+            if entry.starts_with(&MD5_MAGIC_BYTES) {
+                // The MD5 checksum of the previous entries is in the last 16
+                // bytes
+                let computed = md5.clone().finalize();
+                if computed[..] != entry[16..] {
+                    return Err(Error::InvalidChecksum {
+                        expected: entry[16..].to_vec(),
+                        computed: computed.to_vec(),
+                    });
+                }
+            } else {
+                md5.update(entry);
+                partitions.push(Partition::from_bin(entry, index)?);
             }
         }
 
         Err(Error::NoEndMarker)
     }
 
-    /// Attempt to parse a CSV partition table from the given string.
-    ///
-    /// For more information on the partition table format see:
-    /// <https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/partition-tables.html>
-    pub fn try_from_str<S>(string: S) -> Result<Self, Error>
-    where
-        S: Into<String>,
-    {
-        let data = string.into();
-        let mut reader = csv::ReaderBuilder::new()
-            .comment(Some(b'#'))
-            .flexible(true)
-            .has_headers(false)
-            .trim(csv::Trim::All)
-            .from_reader(data.as_bytes());
-
-        // Default offset is 0x8000 in ESP-IDF, partition table size is 0x1000
-        let mut offset = 0x9000;
-
-        let mut partitions = vec![];
-        for record in reader.deserialize() {
-            // Since offsets are optional, we need to update the deserialized
-            // partition when this field is omitted
-            let mut partition: DeserializedCsvPartition = record?;
-            offset = partition.fix_offset(offset);
-
-            let partition = Partition::from(partition);
-            partitions.push(partition);
-        }
-
-        let table = Self::new(partitions);
-        table.validate()?;
+    /// Parse and validate a CSV partition table
+    pub fn try_from_str(csv: impl AsRef<str>, layout: &FlashLayout) -> Result<Self, Error> {
+        let table = Self::new(csv::parse(csv.as_ref(), layout)?);
+        table.validate(layout)?;
 
         Ok(table)
     }
 
-    /// Return a reference to a vector containing each partition in the
-    /// partition table
-    pub fn partitions(&self) -> &Vec<Partition> {
+    /// Return the partitions of the partition table
+    pub fn partitions(&self) -> &[Partition] {
         &self.partitions
     }
 
@@ -216,198 +216,99 @@ impl PartitionTable {
     /// partitions, the MD5 checksum entry and the end marker must fit in the
     /// 0xC00 bytes of the binary table.
     pub fn to_bin(&self) -> Result<Vec<u8>, Error> {
-        const MAX_PARTITION_LENGTH: usize = 0xC00;
-        const PARTITION_TABLE_SIZE: usize = 0x1000;
-
-        // The partition entries and the entry for the MD5 checksum must leave
-        // room for at least one more entry, which is the end marker. This is
-        // the same limit as `gen_esp32part.py` of ESP-IDF.
-        const MAX_PARTITIONS: usize = MAX_PARTITION_LENGTH / PARTITION_SIZE - 2;
-
         if self.partitions.len() > MAX_PARTITIONS {
-            return Err(Error::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "The partition table has {} partitions, but at most {MAX_PARTITIONS} fit in its binary form",
-                    self.partitions.len()
-                ),
-            )));
+            return Err(Error::TooManyPartitions(self.partitions.len()));
         }
 
-        let written = (self.partitions.len() + 1) * PARTITION_SIZE;
+        let mut bin: Vec<u8> = self.partitions.iter().flat_map(Partition::to_bin).collect();
+        let md5 = Md5::digest(&bin);
 
-        let mut result = Vec::with_capacity(PARTITION_TABLE_SIZE);
-        let mut hasher = HashWriter::new(&mut result);
+        bin.extend(MD5_ENTRY_PREFIX);
+        bin.extend(md5);
+        bin.resize(MAX_PARTITION_TABLE_LEN, 0xFF);
 
-        for partition in &self.partitions {
-            partition.write_bin(&mut hasher)?;
-        }
-
-        let (writer, hash) = hasher.compute();
-
-        writer.write_all(&MD5_PART_MAGIC_BYTES)?;
-        writer.write_all(hash.as_slice())?;
-
-        let padding = std::iter::repeat_n(0xFF, MAX_PARTITION_LENGTH - written).collect::<Vec<_>>();
-
-        writer.write_all(&padding)?;
-
-        Ok(result)
+        Ok(bin)
     }
 
     /// Convert a partition table to a CSV string
-    pub fn to_csv(&self) -> Result<String, Error> {
-        let mut csv = String::new();
-
-        // We will use the same common "header" that is used in ESP-IDF
-        csv.push_str("# ESP-IDF Partition Table\n");
-        csv.push_str("# Name,Type,SubType,Offset,Size,Flags\n");
-
-        // Serialize each partition using a [csv::Writer]
-        let mut writer = csv::WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(vec![]);
+    pub fn to_csv(&self) -> String {
+        let mut csv =
+            String::from("# ESP-IDF Partition Table\n# Name,Type,SubType,Offset,Size,Flags\n");
 
         for partition in &self.partitions {
-            partition.write_csv(&mut writer)?;
+            csv.push_str(&partition.to_csv());
+            csv.push('\n');
         }
 
-        // Append the serialized partitions to the header text, leaving us with
-        // our completed CSV text
-        csv.push_str(&String::from_utf8_lossy(&writer.into_inner().unwrap()));
-
-        Ok(csv)
+        csv
     }
 
-    /// Validate a partition table
-    pub fn validate(&self) -> Result<(), Error> {
-        use self::partition::{APP_PARTITION_ALIGNMENT, DATA_PARTITION_ALIGNMENT};
-
-        const MAX_APP_PART_SIZE: u32 = 0x100_0000; // 16MB
-        const OTADATA_SIZE: u32 = 0x2000; // 8kB
-
-        // There must be at least one partition with type 'app'
+    /// Validate a partition table, following `gen_esp32part.py` of ESP-IDF
+    ///
+    /// Additionally, the table must have at least one partition of type
+    /// [`Type::App`].
+    pub fn validate(&self, layout: &FlashLayout) -> Result<(), Error> {
         if self.find_by_type(Type::App).is_none() {
             return Err(Error::NoAppPartition);
         }
 
-        // There can be at most one partition of type 'app' and of subtype
-        // 'factory'
-        if self
-            .partitions
-            .iter()
-            .filter(|p| p.ty() == Type::App && p.subtype() == SubType::App(AppType::Factory))
-            .count()
-            > 1
-        {
-            return Err(Error::MultipleFactoryPartitions);
-        }
-
-        // There can be at most one partition of type 'data' and of subtype
-        // 'otadata'
-        if self
-            .partitions
-            .iter()
-            .filter(|p| p.ty() == Type::Data && p.subtype() == SubType::Data(DataType::Ota))
-            .count()
-            > 1
-        {
-            return Err(Error::MultipleOtadataPartitions);
-        }
-
         for partition in &self.partitions {
-            // Partitions of type 'app' have to be placed at offsets aligned to
-            // 0x10000 (64k)
-            if partition.ty() == Type::App && partition.offset().rem(APP_PARTITION_ALIGNMENT) != 0 {
-                return Err(Error::UnalignedPartition);
-            }
+            partition.validate()?;
+        }
 
-            // Partitions of type 'data' have to be placed at offsets aligned to
-            // 0x1000 (4k)
-            if partition.ty() == Type::Data && partition.offset().rem(DATA_PARTITION_ALIGNMENT) != 0
+        for (index, a) in self.partitions.iter().enumerate() {
+            if self.partitions[index + 1..]
+                .iter()
+                .any(|b| a.name() == b.name())
             {
-                return Err(Error::UnalignedPartition);
-            }
-
-            // App partitions cannot exceed 16MB; see:
-            // https://github.com/espressif/esp-idf/blob/c212305/components/bootloader_support/src/esp_image_format.c#L158-L161
-            if partition.ty() == Type::App && partition.size() > MAX_APP_PART_SIZE {
-                return Err(Error::PartitionTooLarge(partition.name()));
-            }
-
-            if partition.ty() == Type::Data
-                && partition.subtype() == SubType::Data(DataType::Ota)
-                && partition.size() != OTADATA_SIZE
-            {
-                return Err(Error::InvalidOtadataPartitionSize);
+                return Err(Error::DuplicatePartitions(a.name().to_string()));
             }
         }
 
-        for partition_a in &self.partitions {
-            for partition_b in &self.partitions {
-                // Do not compare partitions with themselves :)
-                if partition_a == partition_b {
-                    continue;
-                }
+        let unique_subtypes = [
+            SubType::App(AppType::Factory),
+            SubType::Data(DataType::Ota),
+            SubType::Data(DataType::TeeOta),
+        ];
+        for subtype in unique_subtypes {
+            if self
+                .partitions
+                .iter()
+                .filter(|p| p.subtype() == subtype)
+                .count()
+                > 1
+            {
+                return Err(Error::MultiplePartitions(subtype));
+            }
+        }
 
-                // Partitions cannot have conflicting names
-                if partition_a.name() == partition_b.name() {
-                    return Err(Error::DuplicatePartitions(partition_a.name()));
-                }
+        let table_end = u64::from(layout.partition_table_offset) + u64::from(PARTITION_TABLE_SIZE);
+        if let Some(partition) = self
+            .partitions
+            .iter()
+            .find(|p| u64::from(p.offset()) < table_end && !p.is_primary())
+        {
+            return Err(Error::PartitionBelowPartitionTable {
+                name: partition.name().to_string(),
+                offset: partition.offset(),
+                table_end,
+            });
+        }
 
-                // Partitions cannot overlap each other
-                if partition_a.overlaps(partition_b) {
-                    return Err(Error::OverlappingPartitions(
-                        partition_a.name(),
-                        partition_b.name(),
-                    ));
-                }
+        // With partitions sorted by offset, any overlap includes two
+        // neighbours
+        let mut sorted: Vec<&Partition> = self.partitions.iter().collect();
+        sorted.sort_by_key(|p| p.offset());
+        for pair in sorted.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if u64::from(b.offset()) < a.end() {
+                return Err(Error::OverlappingPartitions(
+                    a.name().to_string(),
+                    b.name().to_string(),
+                ));
             }
         }
 
         Ok(())
-    }
-}
-
-mod hash_writer {
-    use md5::{
-        Digest,
-        Md5,
-        digest::{consts::U16, generic_array::GenericArray},
-    };
-
-    pub(crate) struct HashWriter<W> {
-        inner: W,
-        hasher: Md5,
-    }
-
-    impl<W> std::io::Write for HashWriter<W>
-    where
-        W: std::io::Write,
-    {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.hasher.update(buf);
-            self.inner.write(buf)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.inner.flush()
-        }
-    }
-
-    impl<W> HashWriter<W>
-    where
-        W: std::io::Write,
-    {
-        pub fn new(inner: W) -> Self {
-            Self {
-                inner,
-                hasher: Md5::new(),
-            }
-        }
-
-        pub fn compute(self) -> (W, GenericArray<u8, U16>) {
-            (self.inner, self.hasher.finalize())
-        }
     }
 }
