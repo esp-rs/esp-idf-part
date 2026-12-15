@@ -1,0 +1,16 @@
+# ESP-IDF Partition Table
+# Name,           Type,            SubType,  Offset,  Size,     Flags
+bootloader,       bootloader,      primary,  N/A,     N/A,
+partition_table,  partition_table, primary,  N/A,     N/A,
+tee_0,            app,             tee_0,    ,        192K,
+tee_1,            app,             tee_1,    ,        192K,
+tee_otadata,      data,            tee_ota,  ,        8K,
+nvs,              data,            nvs,      ,        24K,
+factory_nvs,      data,            nvs,      ,        4K,       readonly
+otadata,          data,            ota,      ,        8K,
+ota_0,            app,             ota_0,    ,        1M,
+ota_1,            app,             ota_1,    ,        1M,
+bootloader_ota,   bootloader,      ota,      ,        N/A,
+pt_ota,           partition_table, ota,      ,        N/A,
+storage,          data,            ,         ,        64K,
+custom,           0x40,            0x01,     ,        4K,       encrypted

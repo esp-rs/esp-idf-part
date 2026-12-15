@@ -22,6 +22,8 @@ The following CSV files were taken from the [circuitpython repository](https://g
 - `partitions-8MB-no-uf2.csv`
 - `partitions-8MB.csv`
 
+`esp_tee_bootloader_ota.csv` was crafted by hand, and `esp_tee_bootloader_ota.bin` was generated from it with `gen_esp32part.py --primary-bootloader-offset 0x0` of ESP-IDF v6.0.
+
 The remaining CSV files were crafted by hand.
 
 Any included binary files were generated using [esptool](https://github.com/espressif/esptool/tree/master/esptool) to help ensure compatibility.
