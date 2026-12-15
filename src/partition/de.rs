@@ -207,8 +207,8 @@ fn deserialize_partition_offset_or_size<'de, D>(deserializer: D) -> Result<Optio
 where
     D: Deserializer<'de>,
 {
-    // Begins with one or more digits, optionally followed by a single 'k' or 'm'
-    // character (case-insenstive, exclusive or)
+    // Begins with one or more digits, optionally followed by a single 'k' or
+    // 'm' character (case-insenstive, exclusive or)
     let re = Regex::new(r"(?i)^(\d+)([km]{1})$").unwrap();
 
     let buf = String::deserialize(deserializer)?;
@@ -270,8 +270,8 @@ mod tests {
             Ok(Type::Custom(0x40))
         );
 
-        // Make sure 0x00 and 0x01 map to Type::App and Type::Data respectively if
-        // provided
+        // Make sure 0x00 and 0x01 map to Type::App and Type::Data respectively
+        // if provided
         let deserializer: StrDeserializer<ValueError> = "0x00".into_deserializer();
         assert_eq!(deserialize_partition_type(deserializer), Ok(Type::App));
         let deserializer: StrDeserializer<ValueError> = "0x01".into_deserializer();

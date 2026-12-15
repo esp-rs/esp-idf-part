@@ -85,10 +85,11 @@ impl PartitionTable {
     {
         let input: Vec<u8> = data.into();
 
-        // If a partition table was detected from ESP-IDF (eg. using `esp-idf-sys`) then
-        // it will be passed in its _binary_ form. Otherwise, it will be provided as a
-        // CSV. A binary partition table starts with 0xAA 0x50 magic bytes.
-        if input[..2] == [0xAA, 0x50] {
+        // If a partition table was detected from ESP-IDF (eg. using
+        // `esp-idf-sys`) then it will be passed in its _binary_ form.
+        // Otherwise, it will be provided as a CSV. A binary partition table
+        // starts with 0xAA 0x50 magic bytes.
+        if input.starts_with(&[0xAA, 0x50]) {
             Self::try_from_bytes(&*input)
         } else {
             Self::try_from_str(String::from_utf8(input)?)
@@ -138,8 +139,8 @@ impl PartitionTable {
 
                 ctx.update(line);
             } else {
-                // We're finished parsing the binary data, time to construct and return the
-                // [PartitionTable].
+                // We're finished parsing the binary data, time to construct and
+                // return the [PartitionTable].
                 let table = Self::new(partitions);
                 table.validate()?;
 
@@ -210,9 +211,30 @@ impl PartitionTable {
     }
 
     /// Convert a partition table to binary
+    ///
+    /// Returns an error if the table has more than 94 partitions: the
+    /// partitions, the MD5 checksum entry and the end marker must fit in the
+    /// 0xC00 bytes of the binary table.
     pub fn to_bin(&self) -> Result<Vec<u8>, Error> {
         const MAX_PARTITION_LENGTH: usize = 0xC00;
         const PARTITION_TABLE_SIZE: usize = 0x1000;
+
+        // The partition entries and the entry for the MD5 checksum must leave
+        // room for at least one more entry, which is the end marker. This is
+        // the same limit as `gen_esp32part.py` of ESP-IDF.
+        const MAX_PARTITIONS: usize = MAX_PARTITION_LENGTH / PARTITION_SIZE - 2;
+
+        if self.partitions.len() > MAX_PARTITIONS {
+            return Err(Error::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "The partition table has {} partitions, but at most {MAX_PARTITIONS} fit in its binary form",
+                    self.partitions.len()
+                ),
+            )));
+        }
+
+        let written = (self.partitions.len() + 1) * PARTITION_SIZE;
 
         let mut result = Vec::with_capacity(PARTITION_TABLE_SIZE);
         let mut hasher = HashWriter::new(&mut result);
@@ -226,7 +248,6 @@ impl PartitionTable {
         writer.write_all(&MD5_PART_MAGIC_BYTES)?;
         writer.write_all(hash.as_slice())?;
 
-        let written = self.partitions.len() * PARTITION_SIZE + 32;
         let padding = std::iter::repeat_n(0xFF, MAX_PARTITION_LENGTH - written).collect::<Vec<_>>();
 
         writer.write_all(&padding)?;
@@ -251,8 +272,8 @@ impl PartitionTable {
             partition.write_csv(&mut writer)?;
         }
 
-        // Append the serialized partitions to the header text, leaving us with our
-        // completed CSV text
+        // Append the serialized partitions to the header text, leaving us with
+        // our completed CSV text
         csv.push_str(&String::from_utf8_lossy(&writer.into_inner().unwrap()));
 
         Ok(csv)
@@ -270,7 +291,8 @@ impl PartitionTable {
             return Err(Error::NoAppPartition);
         }
 
-        // There can be at most one partition of type 'app' and of subtype 'factory'
+        // There can be at most one partition of type 'app' and of subtype
+        // 'factory'
         if self
             .partitions
             .iter()
@@ -281,7 +303,8 @@ impl PartitionTable {
             return Err(Error::MultipleFactoryPartitions);
         }
 
-        // There can be at most one partition of type 'data' and of subtype 'otadata'
+        // There can be at most one partition of type 'data' and of subtype
+        // 'otadata'
         if self
             .partitions
             .iter()
@@ -293,13 +316,14 @@ impl PartitionTable {
         }
 
         for partition in &self.partitions {
-            // Partitions of type 'app' have to be placed at offsets aligned to 0x10000
-            // (64k)
+            // Partitions of type 'app' have to be placed at offsets aligned to
+            // 0x10000 (64k)
             if partition.ty() == Type::App && partition.offset().rem(APP_PARTITION_ALIGNMENT) != 0 {
                 return Err(Error::UnalignedPartition);
             }
 
-            // Partitions of type 'data' have to be placed at offsets aligned to 0x1000 (4k)
+            // Partitions of type 'data' have to be placed at offsets aligned to
+            // 0x1000 (4k)
             if partition.ty() == Type::Data && partition.offset().rem(DATA_PARTITION_ALIGNMENT) != 0
             {
                 return Err(Error::UnalignedPartition);
