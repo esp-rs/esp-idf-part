@@ -119,7 +119,7 @@ fn truncate_name(name: &str) -> &str {
 }
 
 fn parse_type(field: &str) -> Result<Type, String> {
-    if let Ok(ty) = parse_int::parse::<u8>(field) {
+    if let Some(ty) = parse_number::<u8>(field) {
         return Ok(Type::from(ty));
     }
 
@@ -143,7 +143,7 @@ fn parse_subtype(ty: Type, field: &str) -> Result<SubType, String> {
         };
     }
 
-    if let Ok(value) = parse_int::parse::<u8>(field) {
+    if let Some(value) = parse_number::<u8>(field) {
         return Ok(SubType::new(ty, value));
     }
 
@@ -178,10 +178,22 @@ fn parse_int(field: &str) -> Result<u32, String> {
         (lowercase.as_str(), 1)
     };
 
-    parse_int::parse::<u32>(number)
-        .ok()
+    parse_number::<u32>(number)
         .and_then(|value| value.checked_mul(multiplier))
         .ok_or_else(|| format!("invalid value '{field}'"))
+}
+
+/// Parse a decimal, hex (`0x`), octal (`0o`) or binary (`0b`) number
+fn parse_number<T: TryFrom<u32>>(field: &str) -> Option<T> {
+    // `parse_int` negates by multiplying with `0 - 1`, which overflows for
+    // unsigned types
+    if field.trim_start().starts_with('-') {
+        return None;
+    }
+
+    parse_int::parse::<u32>(field)
+        .ok()
+        .and_then(|value| T::try_from(value).ok())
 }
 
 #[cfg(test)]
@@ -197,6 +209,9 @@ mod tests {
         assert_eq!(parse_int("0x10K"), Ok(0x4000));
         assert!(parse_int("5000M").is_err());
         assert!(parse_int("N/A").is_err());
+        assert!(parse_int("-0x1000").is_err());
+        assert!(parse_int("-4k").is_err());
+        assert!(parse_int("-0").is_err());
     }
 
     #[test]
@@ -210,6 +225,7 @@ mod tests {
         assert_eq!(parse_type("0x40"), Ok(Type::Custom(0x40)));
         assert!(parse_type("").is_err());
         assert!(parse_type("0x100").is_err());
+        assert!(parse_type("-1").is_err());
     }
 
     #[test]
@@ -249,6 +265,7 @@ mod tests {
         assert!(parse_subtype(Type::Data, "factory").is_err());
         assert!(parse_subtype(Type::Custom(0x40), "nvs").is_err());
         assert!(parse_subtype(Type::App, "").is_err());
+        assert!(parse_subtype(Type::Data, "-1").is_err());
     }
 
     #[test]

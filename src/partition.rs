@@ -381,6 +381,7 @@ impl Flags {
 
 /// A single partition definition
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "PartitionFields")]
 pub struct Partition {
     name: String,
     ty: Type,
@@ -390,15 +391,43 @@ pub struct Partition {
     flags: Flags,
 }
 
+/// The serialized fields of a [Partition], deserialized through
+/// [`Partition::new`]
+#[derive(Deserialize)]
+struct PartitionFields {
+    name: String,
+    ty: Type,
+    subtype: SubType,
+    offset: u32,
+    size: u32,
+    flags: Flags,
+}
+
+impl From<PartitionFields> for Partition {
+    fn from(fields: PartitionFields) -> Self {
+        let PartitionFields {
+            name,
+            ty,
+            subtype,
+            offset,
+            size,
+            flags,
+        } = fields;
+
+        Self::new(name, ty, subtype, offset, size, flags)
+    }
+}
+
 impl Partition {
     /// Construct a new partition
     ///
-    /// A [`SubType::Custom`] subtype is replaced by the named subtype with the
-    /// same value for `ty`, if there is one.
+    /// A [`Type::Custom`] type or [`SubType::Custom`] subtype is replaced by
+    /// the named one with the same value, if there is one.
     pub fn new<S>(name: S, ty: Type, subtype: SubType, offset: u32, size: u32, flags: Flags) -> Self
     where
         S: Into<String>,
     {
+        let ty = Type::from(u8::from(ty));
         let subtype = match subtype {
             SubType::Custom(value) => SubType::new(ty, value),
             named => named,

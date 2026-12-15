@@ -125,10 +125,8 @@ fn test_conversion_between_types() {
 /// 0x0` of ESP-IDF v6.0 from the CSV
 #[test]
 fn test_bootloader_partition_table_and_tee_partitions() {
-    let layout = FlashLayout {
-        primary_bootloader_offset: Some(0x0),
-        ..FlashLayout::default()
-    };
+    let mut layout = FlashLayout::default();
+    layout.primary_bootloader_offset = Some(0x0);
     let bin = fs::read("tests/data/esp_tee_bootloader_ota.bin").unwrap();
     let csv = fs::read_to_string("tests/data/esp_tee_bootloader_ota.csv").unwrap();
 
@@ -172,10 +170,8 @@ fn test_bootloader_partitions_require_bootloader_offsets() {
     assert_eq!(line, 1);
     assert!(message.contains("primary bootloader offset"), "{message}");
 
-    let layout = FlashLayout {
-        primary_bootloader_offset: Some(0x1000),
-        ..FlashLayout::default()
-    };
+    let mut layout = FlashLayout::default();
+    layout.primary_bootloader_offset = Some(0x1000);
     let csv = format!("{FACTORY}recovery, bootloader, recovery, N/A, N/A\n");
     match PartitionTable::try_from_str(csv, &layout) {
         Err(Error::Csv { message, .. }) => {
@@ -187,10 +183,8 @@ fn test_bootloader_partitions_require_bootloader_offsets() {
 
 #[test]
 fn test_partition_table_offset_places_partitions() {
-    let layout = FlashLayout {
-        partition_table_offset: 0x10000,
-        ..FlashLayout::default()
-    };
+    let mut layout = FlashLayout::default();
+    layout.partition_table_offset = 0x10000;
     let csv = "nvs, data, nvs, , 0x6000\nfactory, app, factory, , 1M\n";
     let table = PartitionTable::try_from_str(csv, &layout).unwrap();
 
@@ -259,6 +253,53 @@ fn test_custom_subtypes_are_named_when_known() {
     );
 
     assert_eq!(partition.subtype(), SubType::App(AppType::Ota_0));
+}
+
+#[test]
+fn test_custom_types_are_named_when_known() {
+    let partition = Partition::new(
+        "factory",
+        Type::Custom(0x00),
+        SubType::Custom(0x00),
+        0x10000,
+        0x10000,
+        Flags::empty(),
+    );
+
+    assert_eq!(partition.ty(), Type::App);
+    assert_eq!(partition.subtype(), SubType::App(AppType::Factory));
+}
+
+#[test]
+fn test_deserialized_partitions_are_named_when_known() -> Result<(), String> {
+    let factory = r#"{"name":"factory","ty":"app","subtype":{"app":"factory"},"offset":65536,"size":65536,"flags":""}"#;
+    let custom = r#"{"name":"factory2","ty":{"custom":0},"subtype":{"custom":0},"offset":131072,"size":65536,"flags":""}"#;
+    let json = format!(r#"{{"partitions":[{factory},{custom}]}}"#);
+    let table: PartitionTable = serde_json::from_str(&json).unwrap();
+
+    let partition = table.find("factory2").unwrap();
+    assert_eq!(partition.ty(), Type::App);
+    assert_eq!(partition.subtype(), SubType::App(AppType::Factory));
+
+    match table.validate(&layout()) {
+        Err(Error::MultiplePartitions(SubType::App(AppType::Factory))) => Ok(()),
+        result => Err(format!(
+            "expected `Err(Error::MultiplePartitions(_))`, found `{result:?}`"
+        )),
+    }
+}
+
+#[test]
+fn test_negative_numbers_are_rejected() {
+    for line in [
+        "x, data, nvs, -0x1000, 0x1000",
+        "x, data, nvs, 0x9000, -4K",
+        "x, -1, nvs, 0x9000, 0x1000",
+        "x, data, -1, 0x9000, 0x1000",
+    ] {
+        let (line_number, _) = csv_line_error(&format!("{FACTORY}{line}\n"));
+        assert_eq!(line_number, 2, "{line}");
+    }
 }
 
 #[test]

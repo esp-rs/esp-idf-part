@@ -78,7 +78,15 @@ const END_MARKER: [u8; ENTRY_SIZE] = [0xFF; ENTRY_SIZE];
 ///
 /// These are the `--offset`, `--primary-bootloader-offset` and
 /// `--recovery-bootloader-offset` arguments of `gen_esp32part.py`.
+///
+/// Start from [`FlashLayout::default`] and set the fields you need:
+///
+/// ```rust
+/// let mut layout = esp_idf_part::FlashLayout::default();
+/// layout.primary_bootloader_offset = Some(0x0);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FlashLayout {
     /// Offset of the partition table (`CONFIG_PARTITION_TABLE_OFFSET`)
     ///
